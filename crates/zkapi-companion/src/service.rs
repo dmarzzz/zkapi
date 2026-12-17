@@ -155,7 +155,7 @@ fn oa_verifier_binds_key(result: &Value, station_id: &str, api_key: &str) -> boo
 // A new client has neither a connection pool nor prior TLS session state.
 // It inherits the authenticated local CONNECT proxy for direct TCP or Wisp.
 pub(crate) fn fresh_private_http() -> Result<reqwest::Client, AuthError> {
-    reqwest::Client::builder()
+    zkapi_client::testnet_auth::with_extra_roots(reqwest::Client::builder())
         .timeout(Duration::from_secs(180))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -462,6 +462,36 @@ struct ActiveOpenRouterLease {
     verified: bool,
     verification_detail: Option<String>,
     requests_served: u32,
+}
+
+/// An admitted lease request for cached test leases. Its authorization
+/// carries no saved quote, so no request budget applies.
+#[cfg(test)]
+fn fixture_lease_request(id: &str) -> ApiRequestV2 {
+    let payload = serde_json::to_string(&OpenRouterLeaseAuthorization::default()).unwrap();
+    ApiRequestV2 {
+        client_request_id: id.into(),
+        payload_hash: compute_payload_hash(payload.as_bytes()),
+        payload,
+        public_inputs: zkapi_types::RequestPublicInputsV2 {
+            protocol_version: 2,
+            chain_id: 1,
+            contract_address: Felt252::ZERO,
+            active_root: Felt252::ONE,
+            state_signing_key_x: Felt252::ZERO,
+            state_signing_key_y: Felt252::ONE,
+            request_time: 1,
+            solvency_bound: 0,
+            request_nullifier: Felt252::ONE,
+            authorization_tag: Felt252::ONE,
+            anonymous_commitment_x: Felt252::ONE,
+            anonymous_commitment_y: Felt252::ONE,
+        },
+        proof: Groth16ProofWire {
+            backend: zkapi_types::wire::ProofBackendWire::Groth16Bn254,
+            proof: format!("{id}-proof"),
+        },
+    }
 }
 
 /// What withdrawal settlement found for a pending lease request that has no
@@ -1150,8 +1180,10 @@ impl AuthService {
         &self,
         request_limit_micro_usd: u128,
     ) -> Result<serde_json::Value, AuthError> {
+        // A manifest whose key source is `direct` serves operator-issued
+        // keys; any other deployment keeps the OA org requirement.
         if self.config.request_mode != RequestMode::DirectOpenrouter
-            || !self.config.require_oa_org_key_source
+            || !(self.config.require_oa_org_key_source || self.config.direct_key_source_allowed)
         {
             return Err(AuthError::KeyVerification(
                 "OA bridge requires verified direct mode".into(),
@@ -1240,10 +1272,14 @@ impl AuthService {
         let lease = slot
             .as_mut()
             .ok_or_else(|| AuthError::Wallet("lease disappeared".into()))?;
-        let evidence = lease
-            .verification
-            .as_ref()
-            .ok_or_else(|| AuthError::KeyVerification("missing OA key evidence".into()))?;
+        let Some(evidence) = lease.verification.as_ref() else {
+            // Only a direct ("openrouter") lease has no OA evidence; issuance
+            // accepted it only without the OA requirement.
+            if self.config.direct_key_source_allowed && !self.config.require_oa_org_key_source {
+                return Ok(slot);
+            }
+            return Err(AuthError::KeyVerification("missing OA key evidence".into()));
+        };
         traced("verify-key");
         let outcome = self
             .verify_oa_key(&lease.api_key, lease.expires_at, evidence)
@@ -4633,7 +4669,12 @@ async fn fetch_json<T>(url: &str) -> Result<T, String>
 where
     T: DeserializeOwned,
 {
-    let response = reqwest::get(url)
+    let client = zkapi_client::testnet_auth::with_extra_roots(reqwest::Client::builder())
+        .build()
+        .map_err(|err| format!("cannot build a client for {url}: {err}"))?;
+    let response = client
+        .get(url)
+        .send()
         .await
         .map_err(|err| format!("request failed for {url}: {err}"))?;
     let response = response
@@ -5023,6 +5064,7 @@ mod oa_withdrawal_tests {
             requests_served: 0,
             verification_detail: None,
             client_request_id: "cached-before-reservation".into(),
+            request: fixture_lease_request("cached-before-reservation"),
             api_key: "fixture-key".into(),
             openrouter_api_base: "https://openrouter.ai/api/v1".into(),
             expires_at: now_seconds() + 300,
@@ -5158,6 +5200,7 @@ mod oa_withdrawal_tests {
             requests_served: 0,
             verification_detail: None,
             client_request_id: "new-note-lease".into(),
+            request: fixture_lease_request("new-note-lease"),
             api_key: "fixture-key".into(),
             openrouter_api_base: "https://openrouter.ai/api/v1".into(),
             expires_at: now_seconds() + 300,
@@ -7169,6 +7212,76 @@ mod oa_stale_root_tests {
 }
 
 #[cfg(test)]
+mod direct_key_source_tests {
+    use super::*;
+
+    /// A direct-mode service with a cached, unexpired lease of `key_source`
+    /// "openrouter": no OA evidence, on the trusted inference base.
+    async fn service_with_direct_lease(
+        require_oa: bool,
+        direct_allowed: bool,
+    ) -> (tempfile::TempDir, Arc<AuthService>) {
+        let directory = tempfile::tempdir().unwrap();
+        let service = AuthService::new(AuthConfig {
+            state_dir: directory.path().to_path_buf(),
+            // Nothing listens: the attestation read fails and is skipped.
+            protocol_server_url: "http://127.0.0.1:1".into(),
+            request_mode: RequestMode::DirectOpenrouter,
+            require_oa_org_key_source: require_oa,
+            direct_key_source_allowed: direct_allowed,
+            ..Default::default()
+        })
+        .unwrap();
+        *service.direct_lease.lock().await = Some(ActiveOpenRouterLease {
+            session_id: "oa-single-use".into(),
+            client_request_id: "direct-lease".into(),
+            request: fixture_lease_request("direct-lease"),
+            api_key: "operator-issued-key".into(),
+            openrouter_api_base: service.config.openrouter_inference_base.clone(),
+            expires_at: now_seconds() + 300,
+            settle_after: now_seconds() + 360,
+            verification: None,
+            verified: true,
+            verification_detail: None,
+            requests_served: 0,
+        });
+        (directory, service)
+    }
+
+    #[tokio::test]
+    async fn the_bridge_serves_direct_leases_only_for_a_direct_manifest() {
+        // Neither the OA requirement nor a direct manifest: refused as before.
+        let (_directory, service) = service_with_direct_lease(false, false).await;
+        let error = service.oa_bridge_lease(1_000_000).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("OA bridge requires verified direct mode"),
+            "{error}"
+        );
+        // OA's policy still needs OA evidence for a cached lease.
+        let (_directory, service) = service_with_direct_lease(true, false).await;
+        let error = service.oa_bridge_lease(1_000_000).await.unwrap_err();
+        assert!(
+            error.to_string().contains("missing OA key evidence"),
+            "{error}"
+        );
+        // A direct manifest serves the operator-issued key.
+        let (_directory, service) = service_with_direct_lease(false, true).await;
+        let lease = service.oa_bridge_lease(1_000_000).await.unwrap();
+        assert_eq!(lease["api_key"], "operator-issued-key");
+        assert_eq!(
+            lease["base_url"],
+            service.config.openrouter_inference_base.as_str()
+        );
+        assert_eq!(lease["verified"], true);
+        // Issuance accepts the direct key source only without the OA flag.
+        assert!(enforce_required_key_source(false, "openrouter").is_ok());
+        assert!(enforce_required_key_source(true, "openrouter").is_err());
+    }
+}
+
+#[cfg(test)]
 mod oa_request_archive_tests {
     use super::*;
     use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
@@ -8409,6 +8522,7 @@ mod oa_outage_tests {
         let mut cached = ActiveOpenRouterLease {
             session_id: "test-session".into(),
             client_request_id: "test-lease".into(),
+            request: fixture_lease_request("test-lease"),
             api_key: "test-key".into(),
             openrouter_api_base: url.clone(),
             expires_at: signed.expiry(),

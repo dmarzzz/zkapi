@@ -138,7 +138,7 @@ impl IndexerClient {
         // the indexer from the same origin, so one HTTP/2 connection (and
         // one ShadeNet tunnel) covers both.
         let http = zkapi_client::testnet_auth::http_client().unwrap_or_else(|_| {
-            reqwest::Client::builder()
+            zkapi_client::testnet_auth::with_extra_roots(reqwest::Client::builder())
                 .connect_timeout(timeout)
                 .timeout(timeout)
                 .redirect(reqwest::redirect::Policy::none())

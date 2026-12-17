@@ -569,7 +569,7 @@ async fn rpc(config: &AuthConfig, method: &str, params: Value) -> Result<Value, 
     }
     // New clients inherit the daemon's authenticated local CONNECT proxy,
     // using direct TCP or Wisp with no fallback or account authorization header.
-    let client = reqwest::Client::builder()
+    let client = zkapi_client::testnet_auth::with_extra_roots(reqwest::Client::builder())
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()

@@ -14,7 +14,7 @@ use zkapi_client::exit_policy::CALL_TIMEOUT_SECONDS;
 use crate::error::AuthError;
 
 fn build(timeout: Duration) -> Result<reqwest::Client, AuthError> {
-    reqwest::Client::builder()
+    zkapi_client::testnet_auth::with_extra_roots(reqwest::Client::builder())
         .timeout(timeout)
         .connect_timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())

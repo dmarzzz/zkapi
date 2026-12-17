@@ -12,7 +12,7 @@ use crate::error::ClientError;
 fn shared_http() -> Result<reqwest::Client, ()> {
     static HTTP: OnceLock<Result<reqwest::Client, ()>> = OnceLock::new();
     HTTP.get_or_init(|| {
-        reqwest::Client::builder()
+        with_extra_roots(reqwest::Client::builder())
             // Leave headroom over the 270s per-request queue-aware timeout.
             .timeout(Duration::from_secs(300))
             .redirect(reqwest::redirect::Policy::none())
@@ -24,6 +24,37 @@ fn shared_http() -> Result<reqwest::Client, ()> {
             .map_err(|_| ())
     })
     .clone()
+}
+
+/// Adds the CA certificates of the PEM bundle named by `SSL_CERT_FILE` (the
+/// standard trust-store variable) to the builder's built-in roots, so a
+/// deployment's own CA is trusted besides the public ones. Unset or empty
+/// leaves the builder untouched; an unreadable bundle is reported and ignored.
+pub fn with_extra_roots(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    match std::env::var_os("SSL_CERT_FILE") {
+        Some(path) if !path.is_empty() => with_roots_from(builder, std::path::Path::new(&path)),
+        _ => builder,
+    }
+}
+
+fn with_roots_from(
+    mut builder: reqwest::ClientBuilder,
+    path: &std::path::Path,
+) -> reqwest::ClientBuilder {
+    let certificates = std::fs::read(path)
+        .map_err(|error| error.to_string())
+        .and_then(|pem| {
+            reqwest::Certificate::from_pem_bundle(&pem).map_err(|error| error.to_string())
+        });
+    match certificates {
+        Ok(certificates) => {
+            for certificate in certificates {
+                builder = builder.add_root_certificate(certificate);
+            }
+        }
+        Err(error) => eprintln!("ignoring SSL_CERT_FILE {}: {error}", path.display()),
+    }
+    builder
 }
 
 const HEADER: &str = "X-ZKAPI-Testnet-Password";
@@ -98,6 +129,43 @@ pub fn check_response(response: reqwest::Response) -> Result<reqwest::Response, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A self-signed P-256 CA, as a deployment's own CA would be.
+    const TEST_ROOT: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBPjCB5qADAgECAgkAuyDgGYyJXFcwCgYIKoZIzj0EAwIwGjEYMBYGA1UEAwwP\n\
+emthcGkgdGVzdCByb290MCAXDTI2MTIxNzIyMDQzNFoYDzIxMjYxMTIzMjIwNDM0\n\
+WjAaMRgwFgYDVQQDDA96a2FwaSB0ZXN0IHJvb3QwWTATBgcqhkjOPQIBBggqhkjO\n\
+PQMBBwNCAATJEv0T92c81j07bO7b6qTb/pkUwMFv3hmP3IwTPH494ExOyAQmUBXs\n\
+5MqqcFNRbIy6JqC53MCT1g69nFLFVpeZoxMwETAPBgNVHRMBAf8EBTADAQH/MAoG\n\
+CCqGSM49BAMCA0cAMEQCIGztG/JscPjcweWPG+eslyKYaYirFs2H6DLfjRrO0VYa\n\
+AiBkjUtZe6quGoojWK+qzVYj85AvKaQ0892pSTtuBfOYrg==\n\
+-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn extra_roots_are_additive_and_optional() {
+        let path = std::env::temp_dir().join(format!("zkapi-test-root-{}.pem", std::process::id()));
+        std::fs::write(&path, TEST_ROOT).unwrap();
+        let roots = reqwest::Certificate::from_pem_bundle(TEST_ROOT.as_bytes()).unwrap();
+        assert_eq!(roots.len(), 1);
+        let build = |path: &std::path::Path| {
+            with_roots_from(reqwest::Client::builder(), path)
+                .build()
+                .unwrap()
+        };
+        build(&path);
+        // An unreadable or invalid bundle leaves the built-in roots alone.
+        std::fs::write(&path, "not a certificate").unwrap();
+        build(&path);
+        std::fs::remove_file(&path).unwrap();
+        build(&path);
+        // Without SSL_CERT_FILE the builder is untouched.
+        if std::env::var_os("SSL_CERT_FILE").is_none() {
+            with_extra_roots(reqwest::Client::builder())
+                .build()
+                .unwrap();
+        }
+    }
+
     #[test]
     fn password_is_sepolia_only_and_sensitive() {
         for chain in [1, 11155111] {

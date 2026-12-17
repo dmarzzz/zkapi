@@ -65,7 +65,7 @@ enum Commands {
     /// zkapi-clientd.
     Client {
         /// Deployment manifest URL or local JSON path.
-        #[arg(long)]
+        #[arg(long, env = "ZKAPI_DEPLOYMENT_MANIFEST")]
         deployment: String,
         /// Local HTTP address for OpenAI, Responses, and Ollama-compatible APIs.
         #[arg(long, default_value = "127.0.0.1:11434")]
@@ -213,6 +213,25 @@ struct DeploymentManifest {
     clearance_signing_key: DeploymentCurvePoint,
     #[serde(default)]
     models: Vec<ModelDescriptor>,
+    #[serde(default)]
+    privacy_mode: Option<DeploymentPrivacyMode>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DeploymentPrivacyMode {
+    /// `oa_org` for OA's deployments, `direct` when the operator issues keys.
+    #[serde(default)]
+    ephemeral_key_source: Option<String>,
+}
+
+impl DeploymentManifest {
+    /// Only a manifest that names `direct` allows leases without OA evidence.
+    fn direct_key_source_allowed(&self) -> bool {
+        self.privacy_mode
+            .as_ref()
+            .and_then(|mode| mode.ephemeral_key_source.as_deref())
+            == Some("direct")
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -537,7 +556,10 @@ fn validate_oa_bridge_transport() -> anyhow::Result<()> {
 
 async fn load_deployment_manifest(source: &str) -> anyhow::Result<DeploymentManifest> {
     let bytes = if source.starts_with("https://") || source.starts_with("http://") {
-        reqwest::get(source)
+        zkapi_client::testnet_auth::with_extra_roots(reqwest::Client::builder())
+            .build()?
+            .get(source)
+            .send()
             .await
             .map_err(|err| anyhow::anyhow!("failed to fetch deployment manifest {source}: {err}"))?
             .error_for_status()
@@ -722,6 +744,7 @@ fn auth_service_from_manifest(
         oa_verifier_url: options.oa_verifier_url,
         openrouter_inference_base: options.openrouter_inference_base,
         require_oa_org_key_source: options.require_oa_org_key_source,
+        direct_key_source_allowed: manifest.direct_key_source_allowed(),
     })
     .map_err(Into::into)
 }
@@ -910,6 +933,61 @@ mod tests {
             "state_signing_key": {"x": "0x1", "y": "0x2"},
             "clearance_signing_key": {"x": "0x3", "y": "0x4"}
         })
+    }
+
+    #[tokio::test]
+    async fn the_manifest_key_source_decides_direct_leases() {
+        // A custom network's manifest file, as ZKAPI_DEPLOYMENT_MANIFEST names it.
+        let mut json = manifest_json();
+        json["privacy_mode"] = serde_json::json!({"ephemeral_key_source": "direct"});
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("custom.json");
+        std::fs::write(&path, json.to_string()).unwrap();
+        let custom = load_deployment_manifest(path.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            custom
+                .privacy_mode
+                .as_ref()
+                .unwrap()
+                .ephemeral_key_source
+                .as_deref(),
+            Some("direct")
+        );
+        assert!(custom.direct_key_source_allowed());
+        // OA's manifests name oa_org; a missing or other source is not direct.
+        // (The packaged mainnet manifest is a placeholder without a vault.)
+        for oa in [
+            include_str!("../../../zkapi-clientd/internal/zkapi/deployments/sepolia.json"),
+            include_str!(
+                "../../../zkapi-clientd/internal/zkapi/testdata/deployed/deployments/mainnet.json"
+            ),
+        ] {
+            let manifest: DeploymentManifest = serde_json::from_str(oa).unwrap();
+            assert_eq!(
+                manifest
+                    .privacy_mode
+                    .as_ref()
+                    .unwrap()
+                    .ephemeral_key_source
+                    .as_deref(),
+                Some("oa_org")
+            );
+            assert!(!manifest.direct_key_source_allowed());
+        }
+        for privacy in [
+            None,
+            Some(serde_json::json!({})),
+            Some(serde_json::json!({"ephemeral_key_source": ""})),
+        ] {
+            let mut json = manifest_json();
+            if let Some(privacy) = privacy {
+                json["privacy_mode"] = privacy;
+            }
+            let manifest: DeploymentManifest = serde_json::from_value(json).unwrap();
+            assert!(!manifest.direct_key_source_allowed());
+        }
     }
 
     #[test]

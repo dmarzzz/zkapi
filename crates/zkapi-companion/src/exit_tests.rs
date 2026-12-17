@@ -1573,6 +1573,7 @@ async fn a_live_key_whose_retirement_hangs_delays_the_escape_by_one_budget() {
     *harness.service.direct_lease.lock().await = Some(super::super::ActiveOpenRouterLease {
         session_id: "oa-single-use".into(),
         client_request_id: "live".into(),
+        request: super::super::fixture_lease_request("live"),
         api_key: "fixture-key".into(),
         openrouter_api_base: "https://openrouter.ai/api/v1".into(),
         expires_at: now_seconds() + 300,

@@ -99,6 +99,11 @@ pub struct AuthConfig {
     /// Reject direct/legacy OpenRouter leases and require verifier-backed OA
     /// org evidence. This is an independent anti-downgrade policy.
     pub require_oa_org_key_source: bool,
+    /// The deployment manifest's `privacy_mode.ephemeral_key_source` is
+    /// `direct`: its operator issues the inference keys, so the bridge serves
+    /// direct (`openrouter`) leases without OA evidence. False for OA's
+    /// deployments (`oa_org`) and for a manifest that names no source.
+    pub direct_key_source_allowed: bool,
 }
 
 impl AuthConfig {
@@ -155,6 +160,7 @@ impl Default for AuthConfig {
             oa_verifier_url: "https://verifier2.openanonymity.ai".to_string(),
             openrouter_inference_base: "https://openrouter.ai/api/v1".to_string(),
             require_oa_org_key_source: false,
+            direct_key_source_allowed: false,
         }
     }
 }
