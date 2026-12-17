@@ -234,8 +234,8 @@ func parseStartOptions(args []string) (startOptions, error) {
 	if empty || f.NArg() != 0 {
 		return options, errors.New("start flags require nonempty values; unexpected arguments are not accepted")
 	}
-	if options.network != "" && options.network != "mainnet" && options.network != "sepolia" {
-		return options, errors.New("network must be mainnet or sepolia")
+	if options.network != "" && options.network != "mainnet" && options.network != "sepolia" && options.network != "custom" {
+		return options, errors.New("network must be mainnet, sepolia or custom")
 	}
 	if options.usd != "" {
 		if _, err := parseFundingAmountForAsset(options.usd, 6, "USD"); err != nil {

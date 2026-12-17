@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -237,7 +238,7 @@ func New(config Config) (*Client, error) {
 		return nil, err
 	}
 	if config.InferenceBaseURL == "" {
-		config.InferenceBaseURL = DefaultInferenceBaseURL
+		config.InferenceBaseURL = inferenceBase(config.Network)
 	}
 	config.InferenceBaseURL = strings.TrimRight(config.InferenceBaseURL, "/")
 	u, err := url.Parse(config.InferenceBaseURL)
@@ -268,14 +269,35 @@ func validateLoopbackURL(raw string) error {
 }
 
 func ChainID(network string) (uint64, error) {
+	if manifestFileNetwork(network) {
+		return manifestChainID(deploymentManifestPath())
+	}
 	switch network {
 	case "", "mainnet":
 		return 1, nil
 	case "sepolia":
 		return 11155111, nil
+	case "custom":
+		return 0, errors.New("zkAPI network custom requires " + DeploymentManifestEnv)
 	default:
-		return 0, errors.New("zkAPI network must be mainnet or sepolia")
+		return 0, errors.New("zkAPI network must be mainnet or sepolia (or custom)")
 	}
+}
+
+// manifestChainID reads only chain_id: parseDeploymentIdentity checks the
+// rest against it.
+func manifestChainID(path string) (uint64, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0, fmt.Errorf("read zkAPI deployment manifest: %w", err)
+	}
+	var manifest struct {
+		ChainID uint64 `json:"chain_id"`
+	}
+	if json.Unmarshal(raw, &manifest) != nil || manifest.ChainID == 0 {
+		return 0, errors.New("zkAPI deployment manifest has no chain_id")
+	}
+	return manifest.ChainID, nil
 }
 func Manifest(network string) (string, error) {
 	if _, err := ChainID(network); err != nil {
@@ -397,10 +419,13 @@ func (c *Client) Check(ctx context.Context) error {
 		return &Error{http.StatusBadGateway, "invalid_companion_response"}
 	}
 	expected, _ := ChainID(c.config.Network)
-	if result.ChainID != expected || result.Mode != "direct_openrouter" || !result.RequireOA || result.BridgeVersion != CompanionBridgeVersion || result.ExitConcession != 1 || result.EscapeRoutes < 2 {
+	// The deployment's manifest decides the key source: OA's manifests
+	// (oa_org) require the companion to enforce it, a direct one must not.
+	deployment, _, err := deployedDeployment(c.config.Network)
+	requireOA := err != nil || deployment.requiresOAKeySource()
+	if result.ChainID != expected || result.Mode != "direct_openrouter" || result.RequireOA != requireOA || result.BridgeVersion != CompanionBridgeVersion || result.ExitConcession != 1 || result.EscapeRoutes < 2 {
 		return &Error{http.StatusBadGateway, "companion_policy_mismatch"}
 	}
-	deployment, _, err := deployedDeployment(c.config.Network)
 	if err != nil || result.DeploymentID != deployment.ID || !strings.EqualFold(result.Contract, deployment.Contract) || result.BillingAsset != deployment.Asset || result.BillingUnit != deployment.Unit || result.CircuitID != deployment.Proof.Circuit || result.SetupID != deployment.Proof.SetupID {
 		return &Error{http.StatusBadGateway, "companion_deployment_mismatch"}
 	}

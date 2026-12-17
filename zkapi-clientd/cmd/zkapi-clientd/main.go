@@ -49,12 +49,23 @@ func run(args []string) error {
 	global.StringVar(&dir, "config-dir", dir, "private configuration and wallet directory")
 	protocolFlag := global.String("vault-protocol", os.Getenv("ZKAPI_VAULT_PROTOCOL"), "override saved vault stack: concession or legacy")
 	showVersion := global.Bool("version", false, "print version")
+	manifest := global.String("deployment-manifest", "", "deployment manifest file for --network custom; also replaces the packaged mainnet/sepolia manifest (env "+zkapi.DeploymentManifestEnv+")")
 	global.Usage = help
 	if err := global.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return nil
 		}
 		return err
+	}
+	if *manifest != "" {
+		path, err := filepath.Abs(*manifest)
+		if err != nil {
+			return err
+		}
+		// Before any ChainID or deployment read, and inherited by the companion.
+		if err := os.Setenv(zkapi.DeploymentManifestEnv, path); err != nil {
+			return err
+		}
 	}
 	protocol, err := vaultProtocol(*protocolFlag)
 	if err != nil {
@@ -202,7 +213,7 @@ func run(args []string) error {
 }
 
 func help() {
-	fmt.Fprintln(os.Stderr, `Usage: zkapi-clientd [--config-dir DIR] [--vault-protocol concession|legacy] COMMAND
+	fmt.Fprintln(os.Stderr, `Usage: zkapi-clientd [--config-dir DIR] [--vault-protocol concession|legacy] [--deployment-manifest PATH] COMMAND
 
   config                 Print saved config as JSON; --help for settings
                          --setup: prepare wallet; --menu: wallet actions
@@ -228,7 +239,7 @@ func initialize(dir string, args []string) error {
 		return err
 	}
 	f := flag.NewFlagSet("init", flag.ContinueOnError)
-	f.StringVar(&c.ZKAPI.Network, "network", c.ZKAPI.Network, "mainnet or sepolia")
+	f.StringVar(&c.ZKAPI.Network, "network", c.ZKAPI.Network, "mainnet, sepolia or custom")
 	f.StringVar(&c.VerifierURL, "verifier-url", c.VerifierURL, "verifier HTTPS origin")
 	f.StringVar(&c.RelayURL, "relay-url", c.RelayURL, "Wisp, socks5://IP:PORT, tor://IP:PORT, or shadenet://IP:PORT (default: direct HTTPS)")
 	f.StringVar(&c.ShadenetToken, "shadenet-token", c.ShadenetToken, "token of the local shadenet proxy (required with --relay-url shadenet://IP:PORT)")
@@ -752,7 +763,7 @@ func resolveActiveConfig(ctx context.Context, c config.Config) (config.Config, e
 	var active server.ServiceStatus
 	if json.Unmarshal(data, &active) != nil ||
 		active.Backend != "zkapi" ||
-		(active.Network != "mainnet" && active.Network != "sepolia") {
+		(active.Network != "mainnet" && active.Network != "sepolia" && active.Network != "custom") {
 		return config.Config{}, errors.New("local service returned invalid active-mode metadata; restart it with the current client")
 	}
 	packaged, err := zkapi.PackagedDeployment(active.Network)

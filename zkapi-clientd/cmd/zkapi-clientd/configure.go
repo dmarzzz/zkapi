@@ -33,7 +33,7 @@ func parseConfigureOptions(args []string, out io.Writer) (configureOptions, erro
 	var o configureOptions
 	f := flag.NewFlagSet("config", flag.ContinueOnError)
 	f.SetOutput(out)
-	f.StringVar(&o.network, "network", "", "zkAPI network: mainnet or sepolia")
+	f.StringVar(&o.network, "network", "", "zkAPI network: mainnet, sepolia or custom (with --deployment-manifest)")
 	f.StringVar(&o.listen, "listen", "", "numeric loopback API address and port")
 	f.StringVar(&o.relay, "relay-url", "", "Wisp, socks5://IP:PORT, tor://IP:PORT, or shadenet://IP:PORT; empty selects direct HTTPS")
 	f.StringVar(&o.shadenetToken, "shadenet-token", "", "token of the local shadenet proxy; required with --relay-url shadenet://IP:PORT ('none' clears it)")
@@ -84,8 +84,8 @@ func parseConfigureOptions(args []string, out io.Writer) (configureOptions, erro
 	if selectors > 1 || selectors != 0 && (len(o.fields) != 0 || o.usd != "") {
 		return o, errors.New("use --status, --api-key, --edit, or --menu by itself, without other configuration options")
 	}
-	if o.fields["network"] && o.network != "mainnet" && o.network != "sepolia" {
-		return o, errors.New("network must be mainnet or sepolia")
+	if o.fields["network"] && o.network != "mainnet" && o.network != "sepolia" && o.network != "custom" {
+		return o, errors.New("network must be mainnet, sepolia or custom")
 	}
 	if o.fields["key-reuse-window-seconds"] && (o.keyReuseWindowSeconds < 0 || o.keyReuseWindowSeconds > config.MaxKeyReuseWindowSeconds) {
 		return o, errors.New("key-reuse-window-seconds must be between 0 and 300")

@@ -40,7 +40,7 @@ func CompanionCommand(ctx context.Context, config Config, companion CompanionCon
 		config.Network = "mainnet"
 	}
 	if config.InferenceBaseURL == "" {
-		config.InferenceBaseURL = DefaultInferenceBaseURL
+		config.InferenceBaseURL = inferenceBase(config.Network)
 	}
 	if companion.Binary == "" {
 		companion.Binary = "zkapi-walletd"
@@ -103,7 +103,11 @@ func CompanionCommand(ctx context.Context, config Config, companion CompanionCon
 		return nil, err
 	}
 	clientURL, _ := url.Parse(config.ClientURL)
-	args := []string{"--require-oa-org-key-source", "--oa-verifier-url", companion.VerifierURL, "--openrouter-inference-base", config.InferenceBaseURL, "client", "--deployment", manifestPath, "--mode", "direct-openrouter", "--no-fund", "--listen", clientURL.Host, "--state-dir", stateDir}
+	requireOA := deployment.requiresOAKeySource()
+	args := []string{"--oa-verifier-url", companion.VerifierURL, "--openrouter-inference-base", config.InferenceBaseURL, "client", "--deployment", manifestPath, "--mode", "direct-openrouter", "--no-fund", "--listen", clientURL.Host, "--state-dir", stateDir}
+	if requireOA {
+		args = append([]string{"--require-oa-org-key-source"}, args...)
+	}
 	cmd := exec.CommandContext(ctx, binary, args...)
 	proc.SetParentDeathSignal(cmd)
 	// Explicit environment overrides prevent inherited testnet or legacy mode
@@ -122,7 +126,7 @@ func CompanionCommand(ctx context.Context, config Config, companion CompanionCon
 		}
 	}
 	chain, _ := ChainID(config.Network)
-	cmd.Env = append(cmd.Env, "OA_ZKAPI_BRIDGE_TOKEN="+config.BridgeToken, "OA_ZKAPI_CHAIN_ID="+strconv.FormatUint(chain, 10), "ZKAPI_PROOF_SETUP_DIR="+companion.SetupDir, "ZKAPI_REQUIRE_OA_ORG_KEY_SOURCE=true")
+	cmd.Env = append(cmd.Env, "OA_ZKAPI_BRIDGE_TOKEN="+config.BridgeToken, "OA_ZKAPI_CHAIN_ID="+strconv.FormatUint(chain, 10), "ZKAPI_PROOF_SETUP_DIR="+companion.SetupDir, "ZKAPI_REQUIRE_OA_ORG_KEY_SOURCE="+strconv.FormatBool(requireOA))
 	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
 		cmd.Env = append(cmd.Env, name+"="+companion.ProxyURL)
 	}

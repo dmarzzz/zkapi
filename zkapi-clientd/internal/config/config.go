@@ -28,8 +28,15 @@ const mainnetVerifierURL = "https://verifier-production-20260917.openanonymity.a
 const sepoliaVerifierURL = "https://verifier2.openanonymity.ai"
 
 // DefaultVerifierURL is the reviewed verifier for this network. Unknown networks
-// have no default and are rejected by Validate.
+// have no default and are rejected by Validate. A deployment manifest named
+// by ZKAPI_DEPLOYMENT_MANIFEST supplies its own privacy_mode.verifier_url.
 func DefaultVerifierURL(network string) string {
+	switch network {
+	case "mainnet", "sepolia", "custom":
+		if verifier := manifestVerifierURL(); verifier != "" {
+			return verifier
+		}
+	}
 	switch network {
 	case "mainnet":
 		return mainnetVerifierURL
@@ -38,6 +45,28 @@ func DefaultVerifierURL(network string) string {
 	default:
 		return ""
 	}
+}
+
+// manifestVerifierURL is the verifier of the deployment manifest that
+// ZKAPI_DEPLOYMENT_MANIFEST names (zkapi.DeploymentManifestEnv), if any.
+func manifestVerifierURL() string {
+	path := strings.TrimSpace(os.Getenv("ZKAPI_DEPLOYMENT_MANIFEST"))
+	if path == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var manifest struct {
+		Privacy struct {
+			VerifierURL string `json:"verifier_url"`
+		} `json:"privacy_mode"`
+	}
+	if json.Unmarshal(raw, &manifest) != nil {
+		return ""
+	}
+	return manifest.Privacy.VerifierURL
 }
 
 // SelectNetwork follows the network's verifier only when the profile uses its
@@ -237,8 +266,8 @@ func Validate(c Config) error {
 	if shadenet.IsShadenet(c.RelayURL) && c.ZKAPI.ExternalCompanion {
 		return errors.New("ShadeNet mode requires the managed companion so payment traffic uses the configured ShadeNet proxy")
 	}
-	if c.ZKAPI.Network != "mainnet" && c.ZKAPI.Network != "sepolia" {
-		return errors.New("ZKAPI network must be mainnet or sepolia")
+	if c.ZKAPI.Network != "mainnet" && c.ZKAPI.Network != "sepolia" && c.ZKAPI.Network != "custom" {
+		return errors.New("ZKAPI network must be mainnet, sepolia or custom")
 	}
 	if len(c.ZKAPI.BridgeToken) < 32 {
 		return errors.New("ZKAPI bridge_token must have at least 32 characters")

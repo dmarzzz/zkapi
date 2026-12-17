@@ -300,7 +300,46 @@ type deploymentIdentity struct {
 	Privacy struct {
 		IssuerURL   string `json:"issuer_url"`
 		VerifierURL string `json:"verifier_url"`
+		// EphemeralKeySource is "oa_org" (or absent) when inference keys
+		// must come from the OA org, or "direct" for a deployment whose
+		// operator issues them (serverd's direct mode).
+		EphemeralKeySource      string `json:"ephemeral_key_source"`
+		OpenRouterInferenceBase string `json:"openrouter_inference_base"`
 	} `json:"privacy_mode"`
+}
+
+// DeploymentManifestEnv names a deployment manifest file that replaces the
+// packaged one for mainnet and sepolia, and is the only source for the
+// custom network. The file is validated like a packaged manifest, and a
+// wallet still saves and pins its exact bytes (writeDeploymentManifest).
+const DeploymentManifestEnv = "ZKAPI_DEPLOYMENT_MANIFEST"
+
+func deploymentManifestPath() string {
+	return strings.TrimSpace(os.Getenv(DeploymentManifestEnv))
+}
+
+// manifestFileNetwork reports whether network reads DeploymentManifestEnv.
+func manifestFileNetwork(network string) bool {
+	switch network {
+	case "", "mainnet", "sepolia", "custom":
+		return deploymentManifestPath() != ""
+	}
+	return false
+}
+
+// requiresOAKeySource is true unless the manifest's ephemeral key source is
+// exactly "direct": OA's manifests (oa_org) and a missing source keep the
+// OA org key-source requirement.
+func (d deploymentIdentity) requiresOAKeySource() bool {
+	return d.Privacy.EphemeralKeySource != "direct"
+}
+
+// inferenceBase is the manifest's inference base, else the OpenRouter default.
+func inferenceBase(network string) string {
+	if deployment, _, err := pinnedDeployment(network); err == nil && deployment.Privacy.OpenRouterInferenceBase != "" {
+		return deployment.Privacy.OpenRouterInferenceBase
+	}
+	return DefaultInferenceBaseURL
 }
 
 type curvePoint struct {
@@ -397,7 +436,13 @@ func pinnedDeployment(network string) (deploymentIdentity, []byte, error) {
 	if _, err := ChainID(network); err != nil {
 		return deploymentIdentity{}, nil, err
 	}
-	raw, err := fs.ReadFile(packagedDeployments, "deployments/"+network+".json")
+	var raw []byte
+	var err error
+	if manifestFileNetwork(network) {
+		raw, err = os.ReadFile(deploymentManifestPath())
+	} else {
+		raw, err = fs.ReadFile(packagedDeployments, "deployments/"+network+".json")
+	}
 	if err != nil {
 		return deploymentIdentity{}, nil, errors.New("invalid packaged zkAPI deployment")
 	}
