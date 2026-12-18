@@ -235,7 +235,7 @@ func configure(ctx context.Context, dir string, args []string, ui setupPrompter,
 			{value: "check", label: "Check setup / fund wallet"},
 			{value: "edit", label: "Edit settings"},
 		}
-		sepolia := c.ZKAPI.Network == "sepolia"
+		sepolia := zkapi.UsesTestnetPassword(c.ZKAPI.Network)
 		if sepolia {
 			choices = "check setup, edit settings, password, withdraw, return public ETH, repair deposit, api-key, or quit"
 			menu = append(menu, setupChoice{value: "password", label: "Set Sepolia password"})

@@ -19,7 +19,7 @@ func changeSepoliaAccess(ctx context.Context, dir string, c config.Config, ui se
 }
 
 func checkSepoliaAccess(ctx context.Context, dir string, c config.Config, _ setupPrompter) error {
-	if c.ZKAPI.Network != "sepolia" {
+	if !zkapi.UsesTestnetPassword(c.ZKAPI.Network) {
 		return nil
 	}
 	password, err := config.SepoliaPassword(dir, c.ZKAPI.Network)
@@ -55,7 +55,7 @@ func sepoliaCheckCtx(ctx context.Context, c config.Config) (context.Context, con
 }
 
 func configureSepoliaAccess(ctx context.Context, dir string, c config.Config, ui setupPrompter, change bool) error {
-	if c.ZKAPI.Network != "sepolia" {
+	if !zkapi.UsesTestnetPassword(c.ZKAPI.Network) {
 		return nil
 	}
 	client, err := newRelayClient(c)

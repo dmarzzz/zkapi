@@ -253,3 +253,70 @@ func TestOAManifestsKeepEmptyNoProxy(t *testing.T) {
 		}
 	}
 }
+
+// The OA Sepolia password belongs to the packaged Sepolia deployment. A
+// manifest file names another operator's server, even on Sepolia's own chain:
+// neither that server nor the companion may ever see the password.
+func TestCustomManifestNeverReceivesTheTestnetPassword(t *testing.T) {
+	const password = "oa-shared-secret"
+	requests := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.Header.Get(TestnetPasswordHeader) != "" {
+			t.Error("the custom operator's server received the OA password")
+		}
+		_, _ = w.Write([]byte(`{"authenticated":true}`))
+	}))
+	defer server.Close()
+	t.Setenv("OA_ZKAPI_TESTNET_PASSWORD", password)
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	passed := func(network string) bool {
+		t.Helper()
+		cmd, err := CompanionCommand(context.Background(), Config{Network: network, BridgeToken: testBridgeToken, HTTPClient: &http.Client{}}, CompanionConfig{Binary: binary, SetupDir: devSetupDir, StateDir: t.TempDir(), ProxyURL: "http://bridge:private-local-token@127.0.0.1:8791", TestnetPassword: password})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(cmd.Env, func(entry string) bool { return strings.Contains(entry, password) })
+	}
+	t.Setenv(DeploymentManifestEnv, "")
+	if !UsesTestnetPassword("sepolia") || UsesTestnetPassword("mainnet") || !passed("sepolia") || passed("mainnet") {
+		t.Fatal("the packaged deployments changed their password handling")
+	}
+	direct := "direct"
+	path := writeCustomManifest(t, &direct)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	manifest["protocol_server_url"] = server.URL
+	for _, chain := range []int{31337, 11155111} {
+		manifest["chain_id"] = chain
+		if raw, err = json.Marshal(manifest); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, network := range []string{"sepolia", "mainnet", "custom"} {
+			if _, _, err := deployedDeployment(network); err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckTestnetPassword(context.Background(), network, password, server.Client()); err != nil || UsesTestnetPassword(network) {
+				t.Fatalf("%s on chain %d: password check ran for a manifest file: %v", network, chain, err)
+			}
+			if passed(network) {
+				t.Fatalf("%s on chain %d: the companion received the OA password", network, chain)
+			}
+		}
+	}
+	if requests != 0 {
+		t.Fatalf("the custom operator's server got %d password checks", requests)
+	}
+}

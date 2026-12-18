@@ -117,8 +117,8 @@ func runConfigAction(ctx context.Context, dir string, c config.Config, action st
 
 func runConfigActionWithUSD(ctx context.Context, dir string, c config.Config, action, usd string, ui setupPrompter, out io.Writer) error {
 	if action == "password" {
-		if c.ZKAPI.Network != "sepolia" {
-			return errors.New("password configuration applies only to Sepolia zkAPI")
+		if !zkapi.UsesTestnetPassword(c.ZKAPI.Network) {
+			return errors.New("password configuration applies only to Sepolia zkAPI without a deployment manifest file")
 		}
 		if err := changeSepoliaAccess(ctx, dir, c, ui); err != nil {
 			return err

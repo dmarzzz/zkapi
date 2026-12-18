@@ -13,8 +13,10 @@ const TestnetPasswordFile = "sepolia-password"
 
 // SepoliaPassword is deliberately separate from wallet configuration and from
 // the inference API credential. Environment overrides are never persisted.
+// It belongs to the packaged Sepolia deployment, so it is not read while
+// ZKAPI_DEPLOYMENT_MANIFEST names another one (zkapi.UsesTestnetPassword).
 func SepoliaPassword(dir, network string) (string, error) {
-	if network != "sepolia" {
+	if network != "sepolia" || deploymentManifestPath() != "" {
 		return "", nil
 	}
 	if value, ok := os.LookupEnv("OA_ZKAPI_TESTNET_PASSWORD"); ok {

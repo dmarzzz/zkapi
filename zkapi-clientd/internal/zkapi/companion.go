@@ -152,7 +152,7 @@ func CompanionCommand(ctx context.Context, config Config, companion CompanionCon
 }
 
 func companionTestnetEnvironment(network, password string) []string {
-	if network == "sepolia" && password != "" {
+	if UsesTestnetPassword(network) && password != "" {
 		return []string{"OA_ZKAPI_TESTNET_PASSWORD=" + password}
 	}
 	return nil

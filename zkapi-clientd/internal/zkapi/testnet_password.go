@@ -15,10 +15,18 @@ const TestnetPasswordHeader = "X-ZKAPI-Testnet-Password"
 // privacy transport is healthy.
 var ErrSepoliaUnreachable = errors.New("could not verify Sepolia access; check the server connection and retry")
 
+// UsesTestnetPassword reports whether network takes the OA Sepolia password:
+// only the packaged Sepolia deployment does. A deployment manifest file
+// (DeploymentManifestEnv) names another operator's server, whatever its chain,
+// so the password is never loaded for it, asked for or sent to it.
+func UsesTestnetPassword(network string) bool {
+	return network == "sepolia" && !manifestFileNetwork(network)
+}
+
 // CheckTestnetPassword uses the embedded deployment's server, never a remote
 // manifest or caller-supplied URL. It cannot redirect the shared credential.
 func CheckTestnetPassword(ctx context.Context, network, password string, client *http.Client) error {
-	if network != "sepolia" {
+	if !UsesTestnetPassword(network) {
 		return nil
 	}
 	_, raw, err := deployedDeployment(network)

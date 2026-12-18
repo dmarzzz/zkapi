@@ -47,10 +47,14 @@ func DefaultVerifierURL(network string) string {
 	}
 }
 
+func deploymentManifestPath() string {
+	return strings.TrimSpace(os.Getenv("ZKAPI_DEPLOYMENT_MANIFEST"))
+}
+
 // manifestVerifierURL is the verifier of the deployment manifest that
 // ZKAPI_DEPLOYMENT_MANIFEST names (zkapi.DeploymentManifestEnv), if any.
 func manifestVerifierURL() string {
-	path := strings.TrimSpace(os.Getenv("ZKAPI_DEPLOYMENT_MANIFEST"))
+	path := deploymentManifestPath()
 	if path == "" {
 		return ""
 	}

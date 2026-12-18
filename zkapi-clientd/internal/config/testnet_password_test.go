@@ -78,3 +78,25 @@ func TestSepoliaPasswordRejectsUnsafeFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestSepoliaPasswordIsNotReadForAManifestFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "private")
+	if err := SaveSepoliaPassword(dir, "shared secret"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZKAPI_DEPLOYMENT_MANIFEST", filepath.Join(dir, "lunar.json"))
+	if got, err := SepoliaPassword(dir, "sepolia"); got != "" || err != nil {
+		t.Fatal("saved password loaded for a custom manifest", err)
+	}
+	for _, value := range []string{"temporary override", ""} {
+		t.Setenv("OA_ZKAPI_TESTNET_PASSWORD", value)
+		if got, err := SepoliaPassword(dir, "sepolia"); got != "" || err != nil {
+			t.Fatal("password override read for a custom manifest", err)
+		}
+	}
+	t.Setenv("OA_ZKAPI_TESTNET_PASSWORD", "temporary override")
+	t.Setenv("ZKAPI_DEPLOYMENT_MANIFEST", "")
+	if got, err := SepoliaPassword(dir, "sepolia"); got != "temporary override" || err != nil {
+		t.Fatal("the packaged Sepolia deployment lost its password", err)
+	}
+}

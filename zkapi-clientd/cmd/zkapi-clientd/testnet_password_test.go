@@ -274,3 +274,32 @@ func TestAccessCheckBudgetOutlastsTunnelQueue(t *testing.T) {
 		t.Fatalf("relay budget %v does not cover the 240s tunnel queue", got)
 	}
 }
+
+// With a deployment manifest file, `--network sepolia` is another operator's
+// deployment: no password prompt, check, save or menu entry.
+func TestManifestFileSkipsTheSepoliaPasswordFlow(t *testing.T) {
+	clearPasswordEnvironment(t)
+	dir, c := startTestConfig(t)
+	// The flow stops before it reads the manifest, so the file can be absent.
+	t.Setenv(zkapi.DeploymentManifestEnv, filepath.Join(t.TempDir(), "lunar.json"))
+	ui := &passwordSetupUI{} // Any prompt is an error.
+	if err := prepareSepoliaAccess(context.Background(), dir, c, ui); err != nil {
+		t.Fatalf("setup asked for or checked the password: %v", err)
+	}
+	if err := checkSepoliaAccess(context.Background(), dir, c, ui); err != nil {
+		t.Fatalf("readiness checked the password: %v", err)
+	}
+	ui.passwords = []string{"oa-password"}
+	if err := runConfigAction(context.Background(), dir, c, "password", ui, io.Discard); err == nil || !strings.Contains(err.Error(), "manifest") {
+		t.Fatalf("password action ran for a manifest file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, config.TestnetPasswordFile)); !os.IsNotExist(err) || len(ui.passwords) != 1 {
+		t.Fatal("password was asked for or saved")
+	}
+	menu := &startTestUI{answers: []string{"password", "quit"}}
+	if err := configure(context.Background(), dir, []string{"--menu"}, menu, io.Discard, func(context.Context, string, config.Config, string, setupPrompter, io.Writer) error {
+		return errors.New("menu dispatched the password action")
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
