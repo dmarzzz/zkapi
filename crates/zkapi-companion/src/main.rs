@@ -513,7 +513,9 @@ async fn run_client(options: ClientOptions) -> anyhow::Result<()> {
 
 /// When zkapi-clientd runs the companion (it sets `OA_ZKAPI_BRIDGE_TOKEN`),
 /// every outbound connection must go through its authenticated loopback
-/// CONNECT proxy, with no bypass.
+/// CONNECT proxy. The only bypass is to numeric loopback hosts, which
+/// zkapi-clientd sets for a custom deployment whose endpoints are on this
+/// machine (that traffic never leaves it); OA's deployments get none.
 fn validate_oa_bridge_transport() -> anyhow::Result<()> {
     if std::env::var_os("OA_ZKAPI_BRIDGE_TOKEN").is_none() {
         return Ok(());
@@ -547,11 +549,20 @@ fn validate_oa_bridge_transport() -> anyhow::Result<()> {
     }
     for key in ["NO_PROXY", "no_proxy"] {
         anyhow::ensure!(
-            std::env::var(key).unwrap_or_default().is_empty(),
+            no_proxy_is_loopback_only(&std::env::var(key).unwrap_or_default()),
             "OA proxy bypass is prohibited"
         );
     }
     Ok(())
+}
+
+/// An empty NO_PROXY, or one that lists only numeric loopback addresses.
+fn no_proxy_is_loopback_only(value: &str) -> bool {
+    value.is_empty()
+        || value.split(',').all(|host| {
+            host.parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+        })
 }
 
 async fn load_deployment_manifest(source: &str) -> anyhow::Result<DeploymentManifest> {
@@ -818,6 +829,25 @@ mod tests {
         "/state/sepolia/deployment",
         "--proof-setup-dir=/share/zkapi-clientd/proof-setup",
     ];
+
+    #[test]
+    fn only_loopback_hosts_may_bypass_the_bridge() {
+        for allowed in ["", "127.0.0.1", "127.0.0.1,::1", "127.0.0.2"] {
+            assert!(no_proxy_is_loopback_only(allowed), "{allowed:?}");
+        }
+        for refused in [
+            "*",
+            "localhost",
+            "10.0.0.1",
+            "127.0.0.1,example.com",
+            "127.0.0.1,",
+            " 127.0.0.1",
+            "127.0.0.0/8",
+            ".example.com",
+        ] {
+            assert!(!no_proxy_is_loopback_only(refused), "{refused:?}");
+        }
+    }
 
     #[test]
     fn parses_the_arguments_zkapi_clientd_passes() {

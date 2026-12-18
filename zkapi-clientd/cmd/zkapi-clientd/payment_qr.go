@@ -26,7 +26,12 @@ func paymentRequestURI(q zkapi.AddressPaymentQuote) (string, error) {
 	case 11155111:
 		network = "sepolia"
 	default:
-		return "", invalid
+		// A custom deployment manifest (zkapi.DeploymentManifestEnv) names
+		// its own chain; no other chain is accepted.
+		if chain, err := zkapi.ChainID("custom"); err != nil || chain != q.ChainID {
+			return "", invalid
+		}
+		network = "custom"
 	}
 	if !fundingAddress(q.Address) || strings.EqualFold(q.Address, q.Contract) || !zkapi.MatchesDeployment(network, q.DeploymentID, q.Contract) {
 		return "", invalid

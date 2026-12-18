@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -32,6 +35,52 @@ func TestPaymentRequestURI(t *testing.T) {
 		if err != nil || uri != want {
 			t.Fatalf("chain %d: got %q, %v; want %q", chain, uri, err, want)
 		}
+	}
+}
+
+func TestPaymentRequestURICustomManifestChain(t *testing.T) {
+	raw, err := os.ReadFile("../../internal/zkapi/testdata/deployed/deployments/sepolia.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	manifest["chain_id"] = 31337
+	manifest["deployment_id"] = "lunar-custom-test"
+	manifest["privacy_mode"] = map[string]any{"ephemeral_key_source": "direct", "issuer_url": "https://issuer.lunar.test", "verifier_url": "https://verifier.lunar.test", "openrouter_inference_base": "https://inference.lunar.test/v1"}
+	if raw, err = json.Marshal(manifest); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "custom.json")
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	q := paymentQRTestQuote()
+	q.ChainID = 31337
+	q.Contract, _ = manifest["contract_address"].(string)
+	q.DeploymentID = "lunar-custom-test"
+	// Without the manifest the chain is unknown.
+	t.Setenv(zkapi.DeploymentManifestEnv, "")
+	if _, err := paymentRequestURI(q); err == nil {
+		t.Fatal("chain 31337 accepted without a custom manifest")
+	}
+	t.Setenv(zkapi.DeploymentManifestEnv, path)
+	uri, err := paymentRequestURI(q)
+	if want := "ethereum:" + q.Address + "@31337?value=750001000029999"; err != nil || uri != want {
+		t.Fatalf("got %q, %v; want %q", uri, err, want)
+	}
+	// Another chain, or another vault on the manifest's chain, stays invalid.
+	other := q
+	other.ChainID = 31338
+	if _, err := paymentRequestURI(other); err == nil {
+		t.Fatal("a chain other than the manifest's was accepted")
+	}
+	other = q
+	other.DeploymentID = "another-deployment"
+	if _, err := paymentRequestURI(other); err == nil {
+		t.Fatal("a deployment other than the manifest's was accepted")
 	}
 }
 

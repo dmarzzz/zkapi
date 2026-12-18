@@ -3,10 +3,12 @@ package zkapi
 import (
 	"context"
 	"errors"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -130,7 +132,15 @@ func CompanionCommand(ctx context.Context, config Config, companion CompanionCon
 	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
 		cmd.Env = append(cmd.Env, name+"="+companion.ProxyURL)
 	}
-	cmd.Env = append(cmd.Env, "NO_PROXY=", "no_proxy=")
+	// The HTTPS bridge reaches only public destinations on port 443. A
+	// custom deployment manifest (DeploymentManifestEnv) may name endpoints
+	// on this machine; loopback traffic never leaves it, so those hosts
+	// bypass the bridge. Packaged deployments keep an empty NO_PROXY.
+	noProxy := ""
+	if manifestFileNetwork(config.Network) {
+		noProxy = loopbackHosts(deployment.RPC, deployment.IndexerURL, deployment.ProtocolServerURL, deployment.Privacy.IssuerURL, deployment.Privacy.VerifierURL, deployment.Privacy.OpenRouterInferenceBase, companion.VerifierURL, config.InferenceBaseURL)
+	}
+	cmd.Env = append(cmd.Env, "NO_PROXY="+noProxy, "no_proxy="+noProxy)
 	if companion.ExitRPCURL != "" {
 		if err := ValidateExitRPCURL(companion.ExitRPCURL); err != nil {
 			return nil, err
@@ -146,4 +156,21 @@ func companionTestnetEnvironment(network, password string) []string {
 		return []string{"OA_ZKAPI_TESTNET_PASSWORD=" + password}
 	}
 	return nil
+}
+
+// loopbackHosts lists, comma-separated and sorted, the numeric loopback
+// hosts of the HTTPS URLs among urls.
+func loopbackHosts(urls ...string) string {
+	var hosts []string
+	for _, raw := range urls {
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "https" {
+			continue
+		}
+		if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsLoopback() && !slices.Contains(hosts, u.Hostname()) {
+			hosts = append(hosts, u.Hostname())
+		}
+	}
+	slices.Sort(hosts)
+	return strings.Join(hosts, ",")
 }

@@ -186,3 +186,70 @@ func TestEmbeddedOAManifestsUnchanged(t *testing.T) {
 		}
 	}
 }
+
+// companionEnv is the value the companion sees for key (the last entry wins).
+func companionEnv(t *testing.T, cmd *exec.Cmd, key string) string {
+	t.Helper()
+	at := -1
+	for i, entry := range cmd.Env {
+		if strings.HasPrefix(entry, key+"=") {
+			at = i
+		}
+	}
+	if at < 0 {
+		t.Fatalf("companion environment lacks %s", key)
+	}
+	return strings.TrimPrefix(cmd.Env[at], key+"=")
+}
+
+func TestCustomManifestLoopbackEndpointsBypassTheBridge(t *testing.T) {
+	direct := "direct"
+	path := writeCustomManifest(t, &direct)
+	// Public endpoints all go through the HTTPS bridge.
+	cmd := companionCommandFor(t, "custom")
+	if got := companionEnv(t, cmd, "NO_PROXY"); got != "" {
+		t.Fatalf("public custom endpoints bypass the bridge: NO_PROXY=%q", got)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	manifest["rpc_url"] = "https://127.0.0.1:18711"
+	manifest["protocol_server_url"] = "https://127.0.0.1:18712"
+	manifest["indexer_url"] = "https://127.0.0.1:18713"
+	manifest["privacy_mode"] = map[string]any{"ephemeral_key_source": "direct", "issuer_url": "https://127.0.0.1:18714", "verifier_url": "https://127.0.0.1:18715", "openrouter_inference_base": "https://127.0.0.1:18714/v1"}
+	if raw, err = json.Marshal(manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd = companionCommandFor(t, "custom")
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		if got := companionEnv(t, cmd, key); got != "127.0.0.1" {
+			t.Fatalf("%s=%q, want the loopback host", key, got)
+		}
+	}
+	if got := companionEnv(t, cmd, "HTTPS_PROXY"); got != "http://bridge:private-local-token@127.0.0.1:8791" {
+		t.Fatalf("other destinations left the bridge: HTTPS_PROXY=%q", got)
+	}
+	if got := loopbackHosts("https://[::1]:1/", "https://127.0.0.1:2", "http://127.0.0.2:3", "https://localhost:4", "https://10.0.0.1", "https://127.0.0.1:5"); got != "127.0.0.1,::1" {
+		t.Fatalf("loopbackHosts = %q", got)
+	}
+}
+
+func TestOAManifestsKeepEmptyNoProxy(t *testing.T) {
+	t.Setenv(DeploymentManifestEnv, "")
+	for _, network := range []string{"mainnet", "sepolia"} {
+		cmd := companionCommandFor(t, network)
+		for _, key := range []string{"NO_PROXY", "no_proxy"} {
+			if got := companionEnv(t, cmd, key); got != "" {
+				t.Fatalf("%s: %s=%q", network, key, got)
+			}
+		}
+	}
+}
