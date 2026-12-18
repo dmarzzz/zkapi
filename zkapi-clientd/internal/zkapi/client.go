@@ -17,6 +17,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/OpenAnonymity/oa-chat/oa-clientd/pkg/activity"
@@ -557,7 +558,7 @@ func (c *Client) Complete(ctx context.Context, body json.RawMessage) (*http.Resp
 	req.Header.Set("Authorization", "Bearer "+lease.APIKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	response, err := c.inference.Do(req)
+	response, err := c.sendInference(req)
 	if response != nil {
 		response.Header.Del("X-OA-Verification-Status")
 		response.Header.Del("X-OA-Verification-Detail")
@@ -579,7 +580,7 @@ func (c *Client) Complete(ctx context.Context, body json.RawMessage) (*http.Resp
 	}
 	// Only a successfully drained response retains its bounded key. An early
 	// close, body error, or cancellation can leave provider usage ambiguous.
-	// Never retry inference automatically, even with a replacement key.
+	// Never retry sent inference automatically, even with a replacement key.
 	response.Body = holdResponseSlotResult(ctx, response.Body, func(complete bool) {
 		if !complete {
 			c.cachedLease = nil
@@ -592,6 +593,65 @@ func (c *Client) Complete(ctx context.Context, body json.RawMessage) (*http.Resp
 	})
 	transferred = true
 	return response, nil
+}
+
+// Attempts and pause for an inference connection that never opened.
+const inferenceConnectAttempts = 3
+
+var inferenceConnectRetryDelay = time.Second
+
+// unsentBody records whether the transport started to read the request body.
+// net/http reads it only to write the request to an open connection.
+type unsentBody struct {
+	io.Reader
+	state atomic.Int32 // 0 untouched, 1 read, 2 revoked
+}
+
+func (b *unsentBody) Read(p []byte) (int, error) {
+	if !b.state.CompareAndSwap(0, 1) && b.state.Load() != 1 {
+		return 0, errors.New("the request was given up before it was sent")
+	}
+	return b.Reader.Read(p)
+}
+
+func (b *unsentBody) Close() error { return nil }
+
+// revoke reports whether nothing was read, and makes sure nothing will be.
+func (b *unsentBody) revoke() bool { return b.state.CompareAndSwap(0, 2) }
+
+// sendInference sends req once. With a direct manifest it also repeats a
+// connection that never opened (over Tor a circuit can time out): nothing of
+// the body was read, so the provider cannot have received or charged it. Any
+// later failure is ambiguous and is never retried. OA's deployments get one
+// attempt, as before.
+func (c *Client) sendInference(req *http.Request) (*http.Response, error) {
+	deployment, _, err := deployedDeployment(c.config.Network)
+	if err != nil || deployment.requiresOAKeySource() || req.GetBody == nil {
+		return c.inference.Do(req)
+	}
+	ctx := req.Context()
+	for attempt := 1; ; attempt++ {
+		reader, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		body := &unsentBody{Reader: reader}
+		try := req.Clone(ctx)
+		// No GetBody: the transport must not replace the watched body.
+		try.Body, try.GetBody = body, nil
+		response, err := c.inference.Do(try)
+		if err == nil || !body.revoke() || attempt == inferenceConnectAttempts {
+			return response, err
+		}
+		activity.Diagnostic(ctx, "inference connection did not open (attempt %d of %d); nothing was sent", attempt, inferenceConnectAttempts)
+		timer := time.NewTimer(inferenceConnectRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // completeWithTicket sends the request with a ticket's key, outside the
