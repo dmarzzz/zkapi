@@ -314,9 +314,15 @@ fn cached_quote(key: &str) -> Option<Quote> {
     }
 }
 
+/// Tests prove against changing servers, so only the keys a test enters here
+/// are cached.
 #[cfg(test)]
-fn cached_quote(_key: &str) -> Option<Quote> {
-    None
+static TEST_QUOTES: std::sync::Mutex<std::collections::BTreeMap<String, Option<Quote>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn cached_quote(key: &str) -> Option<Quote> {
+    TEST_QUOTES.lock().unwrap().get(key).cloned().flatten()
 }
 
 #[cfg(not(test))]
@@ -326,7 +332,37 @@ fn store_quote(key: String, quote: &Quote) {
 }
 
 #[cfg(test)]
-fn store_quote(_key: String, _quote: &Quote) {}
+fn store_quote(key: String, quote: &Quote) {
+    if let Some(slot) = TEST_QUOTES.lock().unwrap().get_mut(&key) {
+        *slot = Some(quote.clone());
+    }
+}
+
+#[cfg(not(test))]
+fn drop_cached_quote(key: &str) {
+    let cache = QUOTE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if guard.as_ref().is_some_and(|(cached_key, _)| cached_key == key) {
+        *guard = None;
+    }
+}
+
+#[cfg(test)]
+fn drop_cached_quote(key: &str) {
+    if let Some(slot) = TEST_QUOTES.lock().unwrap().get_mut(key) {
+        *slot = None;
+    }
+}
+
+/// The server refused this deployment's quote (a newer feed round is final,
+/// or it expired): the next request reads a new one. The quote stays cached
+/// until it expires otherwise, and every request until then would be refused.
+/// Only for a `direct` manifest; OA's deployments behave as before.
+pub(crate) fn forget_quote(config: &AuthConfig) {
+    if config.direct_key_source_allowed {
+        drop_cached_quote(&quote_cache_key(config));
+    }
+}
 
 /// Establish and validate the protocol-server connection before a
 /// non-idempotent lease POST. A CONNECT can wait in ShadeNet's budget queue
@@ -371,17 +407,36 @@ pub(crate) async fn ensure_protocol_connection(config: &AuthConfig) -> Result<()
     ))
 }
 
+/// How often a quote is read when the feed's round moves during the read.
+const QUOTE_ROUND_ATTEMPTS: usize = 3;
+#[cfg(not(test))]
+const QUOTE_ROUND_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+const QUOTE_ROUND_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(1);
+
 pub(crate) async fn verified_quote(config: &AuthConfig) -> Result<Quote, AuthError> {
     let key = quote_cache_key(config);
     if let Some(quote) = cached_quote(&key) {
         return Ok(quote);
     }
-    let quote = verified_quote_uncached(config).await?;
-    store_quote(key, &quote);
-    Ok(quote)
+    for attempt in 1..=QUOTE_ROUND_ATTEMPTS {
+        if let Some(quote) = verified_quote_uncached(config).await? {
+            store_quote(key, &quote);
+            return Ok(quote);
+        }
+        tracing::warn!("billing quote: the feed's round moved during the read (attempt {attempt})");
+        if attempt < QUOTE_ROUND_ATTEMPTS {
+            tokio::time::sleep(QUOTE_ROUND_RETRY_DELAY).await;
+        }
+    }
+    Err(invalid())
 }
 
-async fn verified_quote_uncached(config: &AuthConfig) -> Result<Quote, AuthError> {
+/// None when the finalized feed is at another round than the server's quote:
+/// a new round became final between the server's read and this one (over Tor
+/// they are many seconds apart), so both must be read again. Only for a
+/// `direct` manifest; OA's deployments fail at once, as before.
+async fn verified_quote_uncached(config: &AuthConfig) -> Result<Option<Quote>, AuthError> {
     // Leg-by-leg diagnostics: every failure below collapses to the same
     // invalid() so a caller cannot probe the oracle; the trace exists only
     // locally and carries no secret material (URLs, status codes, and the
@@ -536,6 +591,11 @@ async fn verified_quote_uncached(config: &AuthConfig) -> Result<Quote, AuthError
             )))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if config.direct_key_source_allowed
+        && words[0] != decimal(&quote.round_id).map_err(|_| failed("rpc-feed-round-words"))?
+    {
+        return Ok(None);
+    }
     if words[0] != decimal(&quote.round_id).map_err(|_| failed("rpc-feed-round-words"))?
         || words[1] != decimal(&quote.answer).map_err(|_| failed("rpc-feed-round-words"))?
         || words[2] == 0
@@ -556,7 +616,7 @@ async fn verified_quote_uncached(config: &AuthConfig) -> Result<Quote, AuthError
         return Err(invalid());
     }
     tracing::info!("billing quote: fully verified");
-    Ok(quote)
+    Ok(Some(quote))
 }
 pub(crate) fn saved_quote(config: &AuthConfig, payload: &str) -> Result<Option<Quote>, AuthError> {
     let mut value: Value = serde_json::from_str(payload).map_err(|_| invalid())?;
@@ -600,7 +660,7 @@ pub(crate) fn expired_under_earlier_pins(config: &AuthConfig, payload: &str) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     fn fixture() -> (AuthConfig, Quote) {
         let config = AuthConfig {
@@ -804,5 +864,99 @@ mod tests {
             assert!(verified_quote(&config).await.is_err(), "mode {value}");
         }
         server.abort();
+    }
+
+    /// A deployment whose server quotes the rounds in `quoted` in turn (then
+    /// the last), while the finalized feed is at round `finalized` with
+    /// `answer`. Returns the result and the number of quotes read.
+    async fn quote_across_rounds(
+        direct: bool,
+        quoted: &'static [u64],
+        finalized: u64,
+        answer: u128,
+    ) -> (Result<Quote, AuthError>, usize) {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let (mut config, quote) = fixture();
+        config.direct_key_source_allowed = direct;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let updated_at = quote.updated_at;
+        let router = Router::new()
+            .route(
+                "/v2/billing/quote",
+                get(move || {
+                    let read = counted.fetch_add(1, Ordering::SeqCst);
+                    let mut quote = quote.clone();
+                    quote.round_id = quoted[read.min(quoted.len() - 1)].to_string();
+                    async move { Json(json!(quote)) }
+                }),
+            )
+            .route(
+                "/rpc",
+                post(move |Json(body): Json<Value>| async move {
+                    let result = match body["method"].as_str().unwrap() {
+                        "eth_chainId" => json!("0x1"),
+                        "eth_getBlockByNumber" => {
+                            json!({"number":"0x10","hash":format!("0x{}", "aa".repeat(32))})
+                        }
+                        _ => match body["params"][0]["data"].as_str().unwrap() {
+                            "0x4d1352fd" => json!(format!("0x{:064x}", 1_000_000_000u128)),
+                            "0x631b2f10" => json!(format!("0x{:064x}", 0)),
+                            "0x313ce567" => json!(format!("0x{:064x}", 8)),
+                            _ => json!(format!(
+                                "0x{finalized:064x}{answer:064x}{updated_at:064x}{updated_at:064x}{finalized:064x}"
+                            )),
+                        },
+                    };
+                    Json(json!({"jsonrpc":"2.0","id":1,"result":result}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        config.protocol_server_url = url.clone();
+        config.demo_rpc_url = Some(format!("{url}/rpc"));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result = verified_quote(&config).await;
+        server.abort();
+        (result, reads.load(Ordering::SeqCst))
+    }
+    #[tokio::test]
+    async fn a_round_that_moves_during_the_read_is_read_again_for_a_direct_manifest() {
+        const ANSWER: u128 = 250_000_000_000;
+        // The feed moved from 123 to 124 after the server read it.
+        let (quote, reads) = quote_across_rounds(true, &[123, 124], 124, ANSWER).await;
+        assert_eq!((quote.unwrap().round_id.as_str(), reads), ("124", 2));
+        // A server that stays on another round is refused, after a bound.
+        let (quote, reads) = quote_across_rounds(true, &[123], 124, ANSWER).await;
+        assert!(quote.is_err());
+        assert_eq!(reads, QUOTE_ROUND_ATTEMPTS);
+        // Another price at the same round is no race: refused at once.
+        let (quote, reads) = quote_across_rounds(true, &[124], 124, ANSWER + 1).await;
+        assert!(quote.is_err());
+        assert_eq!(reads, 1);
+        // OA's deployments still fail at once.
+        let (quote, reads) = quote_across_rounds(false, &[123, 124], 124, ANSWER).await;
+        assert!(quote.is_err());
+        assert_eq!(reads, 1);
+    }
+    /// Caches a quote for `config`'s deployment, as a verified read does.
+    pub(crate) fn cache_a_quote(config: &AuthConfig) {
+        let (_, quote) = fixture();
+        TEST_QUOTES
+            .lock()
+            .unwrap()
+            .insert(quote_cache_key(config), None);
+        store_quote(quote_cache_key(config), &quote);
+        assert!(has_cached_quote(config));
+    }
+    pub(crate) fn has_cached_quote(config: &AuthConfig) -> bool {
+        cached_quote(&quote_cache_key(config)).is_some()
     }
 }

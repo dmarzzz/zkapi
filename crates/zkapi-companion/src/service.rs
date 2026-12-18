@@ -56,6 +56,13 @@ const STALE_ROOT_RESEND_DELAYS: [Duration; 4] = [
 #[cfg(test)]
 const STALE_ROOT_RESEND_DELAYS: [Duration; 4] = [Duration::from_millis(1); 4];
 
+/// Bound of each read behind the client UI's config. The tests prove in
+/// parallel and can starve a local read for longer than that, so they wait.
+#[cfg(not(test))]
+const CONFIG_READ_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const CONFIG_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// `currentRoot()` of the vault.
 const VAULT_CURRENT_ROOT_SELECTOR: &str = "0xfdab463d";
 
@@ -1592,9 +1599,9 @@ impl AuthService {
             self.config.protocol_server_url.trim_end_matches('/')
         );
         let (summary, health) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(2), fetch_json::<Value>(&summary_url)),
+            tokio::time::timeout(CONFIG_READ_TIMEOUT, fetch_json::<Value>(&summary_url)),
             tokio::time::timeout(
-                Duration::from_secs(2),
+                CONFIG_READ_TIMEOUT,
                 fetch_json::<ServerHealthSnapshot>(&health_url)
             ),
         );
@@ -3279,6 +3286,7 @@ impl AuthService {
                 // request's own identifiers, so the journal is archived, from
                 // where a later finalized receipt still installs.
                 wallet.archive_pending_request("discarded_expired_unaccepted")?;
+                crate::oa_native::forget_quote(&config);
                 Ok(())
             })
         })
@@ -8866,6 +8874,38 @@ mod oa_native_recovery_tests {
         );
         assert_eq!(archived[0].journal.user_rerandomization, Felt252::ONE);
         server.abort();
+    }
+
+    /// A server that refused a request's quote refuses it again: once the
+    /// request is retired, the next one must not be proved against the same
+    /// cached quote. OA's deployments keep their cache, as before.
+    #[tokio::test]
+    async fn a_refused_quote_leaves_the_cache_of_a_direct_deployment() {
+        use crate::oa_native::tests::{cache_a_quote, has_cached_quote};
+        use axum::{routing::post, Json, Router};
+        for direct in [true, false] {
+            let (_directory, mut config, request) = fixture();
+            config.direct_key_source_allowed = direct;
+            let reply = json!({"status":"superseded_unaccepted",
+                "client_request_id":request.client_request_id,
+                "request_nullifier":request.public_inputs.request_nullifier,
+                "payload_hash":request.payload_hash});
+            let router = Router::new().route(
+                "/v2/openrouter/leases/saved-native/expire",
+                post(move || async move { Json(reply) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            config.protocol_server_url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let service = AuthService::new(config.clone()).unwrap();
+            cache_a_quote(&config);
+            service
+                .refresh_unaccepted_native_request(request)
+                .await
+                .unwrap();
+            assert_eq!(has_cached_quote(&config), !direct);
+            server.abort();
+        }
     }
 
     /// A release may move the pinned feed, its decimals or the maximum quote
