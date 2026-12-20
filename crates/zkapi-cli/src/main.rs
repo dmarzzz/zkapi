@@ -71,6 +71,10 @@ enum Commands {
         /// OpenRouter management API base for direct lease provisioning.
         #[arg(long, default_value = "https://openrouter.ai/api")]
         openrouter_api_base: String,
+        /// Public HTTPS base including /v1 advertised in direct leases. Must
+        /// match the client manifest. Defaults to --openrouter-api-base + /v1.
+        #[arg(long, conflicts_with = "oa_org_url")]
+        openrouter_inference_base: Option<String>,
         /// OpenRouter Management API key used only to mint bounded runtime leases.
         #[arg(long)]
         openrouter_management_key: Option<String>,
@@ -415,6 +419,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Serverd {
             listen,
             openrouter_api_base,
+            openrouter_inference_base,
             openrouter_management_key,
             oa_org_url,
             openrouter_lease_ttl_seconds,
@@ -446,7 +451,6 @@ async fn main() -> anyhow::Result<()> {
             // re-validates the seeds and checks their keys against the vault.
             let (state_seed, clear_seed) =
                 operator_signing_seeds(state_seed, clear_seed, |name| std::env::var(name).ok())?;
-            let openrouter_api_base_for_leases = openrouter_api_base.clone();
             let openrouter_management_key = resolve_secret(
                 openrouter_management_key,
                 std::env::var("ZKAPI_OPENROUTER_MANAGEMENT_KEY").ok(),
@@ -462,7 +466,7 @@ async fn main() -> anyhow::Result<()> {
                 (Some(management_key), None, None) => {
                     Some(OpenRouterLeaseSourceConfig::OpenRouter {
                         management_key,
-                        api_base: openrouter_api_base_for_leases,
+                        api_base: openrouter_api_base,
                     })
                 }
                 (None, Some(org_base_url), Some(shared_secret)) => {
@@ -513,6 +517,7 @@ async fn main() -> anyhow::Result<()> {
                 indexer_url,
                 root_poll_interval_ms,
                 openrouter_leases,
+                openrouter_inference_base,
                 native_billing,
                 proof_setup_dir: cli.proof_setup_dir.clone(),
                 allow_legacy_clearance,
@@ -881,6 +886,34 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn inference_base_is_a_direct_only_server_option() {
+        let args = [
+            "zkapi",
+            "serverd",
+            "--native-billing-rpc-url",
+            "https://rpc.example",
+            "--native-price-feed-address",
+            "0x694AA1769357215DE4FAC081bf1f309aDC325306",
+            "--openrouter-api-base",
+            "http://keyd:18722",
+            "--openrouter-inference-base",
+            "https://gateway.example/v1",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Commands::Serverd {
+                openrouter_api_base,
+                openrouter_inference_base: Some(base),
+                ..
+            } if openrouter_api_base == "http://keyd:18722" && base == "https://gateway.example/v1"
+        ));
+        let oa = args
+            .into_iter()
+            .chain(["--oa-org-url", "https://org.example"]);
+        assert!(Cli::try_parse_from(oa).is_err());
     }
 
     #[test]

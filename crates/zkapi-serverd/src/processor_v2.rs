@@ -1429,7 +1429,10 @@ impl RequestProcessor {
                     Ok(created) => (
                         created.key,
                         created.hash,
-                        provisioner.inference_base(),
+                        self.config
+                            .openrouter_inference_base
+                            .clone()
+                            .unwrap_or_else(|| provisioner.inference_base()),
                         requested_expires_at,
                         None,
                     ),
@@ -5605,18 +5608,21 @@ mod tests {
     /// OpenRouter API base), which the startup key-source check compares.
     #[tokio::test]
     async fn issued_lease_records_its_issuers_identity() {
-        for oa in [false, true] {
+        let public = "https://gateway.example/v1";
+        for (oa, advertised) in [(false, None), (false, Some(public)), (true, None)] {
             let state = Arc::new(std::sync::Mutex::new(IssuanceMock::default()));
-            let (processor, request, server) = issuance_processor(oa, state).await;
-            processor.issue_openrouter_lease(&request).await.unwrap();
-            let identity = processor
-                .config
-                .openrouter_leases
-                .as_ref()
-                .unwrap()
-                .source
-                .identity();
+            let (mut processor, request, server) = issuance_processor(oa, state).await;
+            processor.config.openrouter_inference_base = advertised.map(str::to_owned);
+            processor.config.validate_native_mode().unwrap();
+            let issued = processor.issue_openrouter_lease(&request).await.unwrap();
+            let identity = processor.lease_config().unwrap().source.identity();
             assert!(identity.starts_with("http://127.0.0.1:"), "{identity}");
+            let expected = match (oa, advertised) {
+                (true, _) => "https://openrouter.ai/api/v1".to_owned(),
+                (false, Some(base)) => base.to_owned(),
+                (false, None) => format!("{identity}/v1"),
+            };
+            assert_eq!(issued.lease.openrouter_api_base, expected);
             assert_eq!(
                 processor.store.query_i64_for_test(
                     "SELECT COUNT(*) FROM openrouter_leases
