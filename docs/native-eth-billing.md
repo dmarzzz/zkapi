@@ -618,6 +618,12 @@ URL or the API base, without credentials, query or trailing slash. Rotating the
 org's shared secret or the management key keeps that endpoint and is not a
 change.
 
+In direct mode, `--openrouter-inference-base` sets the public URL sent to
+clients. Use the canonical HTTPS base including `/v1` from the client manifest.
+The default appends `/v1` to `--openrouter-api-base`. Only the management base
+identifies the issuer, so drain old leases before moving management to a
+private URL even if the public inference URL stays the same.
+
 The server therefore refuses to start while its database holds, of another key
 source or endpoint, a lease that only that source can settle (one that may have
 been delivered and has no committed charge) or, when leaving direct OpenRouter

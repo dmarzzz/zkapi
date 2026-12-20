@@ -270,6 +270,9 @@ pub struct ServerConfig {
     pub root_poll_interval_ms: u64,
     /// Required prompt-private OpenRouter lease configuration.
     pub openrouter_leases: Option<OpenRouterLeaseConfig>,
+    /// Public inference URL advertised in direct leases only. Management and
+    /// the recorded issuer identity stay on the provider's API base.
+    pub openrouter_inference_base: Option<String>,
     /// Required native ETH oracle configuration, checked before server startup.
     pub native_billing: Option<crate::native_billing::NativeBillingConfig>,
     /// Directory containing the v2 Groth16 proving/verifying key files.
@@ -332,6 +335,28 @@ impl ServerConfig {
             self.openrouter_leases.is_some(),
             "native ETH requires prompt-private leases"
         );
+        if let Some(base) = &self.openrouter_inference_base {
+            anyhow::ensure!(
+                matches!(
+                    self.openrouter_leases.as_ref().map(|lease| &lease.source),
+                    Some(OpenRouterLeaseSourceConfig::OpenRouter { .. })
+                ),
+                "--openrouter-inference-base requires direct key issuance"
+            );
+            anyhow::ensure!(
+                reqwest::Url::parse(base).is_ok_and(|url| {
+                    url.scheme() == "https"
+                        && url.has_host()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                        && url.path().trim_end_matches('/').ends_with("/v1")
+                        && url.as_str() == base
+                }),
+                "--openrouter-inference-base must be a canonical HTTPS URL ending in /v1 without credentials, query or fragment"
+            );
+        }
         anyhow::ensure!(
             self.request_charge_cap > 0
                 && self.request_charge_cap <= crate::native_billing::MAX_SAFE_UNITS,
@@ -459,6 +484,7 @@ impl std::fmt::Debug for ServerConfig {
             indexer_url,
             root_poll_interval_ms,
             openrouter_leases,
+            openrouter_inference_base,
             native_billing,
             proof_setup_dir,
             allow_legacy_clearance,
@@ -485,6 +511,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("indexer_url", indexer_url)
             .field("root_poll_interval_ms", root_poll_interval_ms)
             .field("openrouter_leases", openrouter_leases)
+            .field("openrouter_inference_base", openrouter_inference_base)
             // NativeBillingConfig's Debug redacts its RPC URL (provider API keys).
             .field("native_billing", native_billing)
             .field("proof_setup_dir", proof_setup_dir)
@@ -522,6 +549,7 @@ impl Default for ServerConfig {
             indexer_url: None,
             root_poll_interval_ms: 1_000,
             openrouter_leases: None,
+            openrouter_inference_base: None,
             native_billing: None,
             proof_setup_dir: "protocol/setup/v2-concession".to_string(),
             allow_legacy_clearance: false,
@@ -668,6 +696,34 @@ mod tests {
             ..crate::test_support::lease_config()
         };
         assert!(overflow.validate_settlement_timing(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn inference_base_requires_direct_issuance_and_a_public_https_base() {
+        let mut config = ServerConfig {
+            native_billing: Some(crate::test_support::native_config()),
+            openrouter_leases: Some(crate::test_support::lease_config()),
+            openrouter_inference_base: Some("https://gateway.example/v1".into()),
+            ..Default::default()
+        };
+        assert!(config.validate_native_mode().is_err()); // OA org
+        config.openrouter_leases.as_mut().unwrap().source =
+            OpenRouterLeaseSourceConfig::OpenRouter {
+                management_key: "test".into(),
+                api_base: "http://keyd:18722".into(),
+            };
+        config.validate_native_mode().unwrap();
+        for invalid in [
+            "http://keyd:18722/v1",
+            "https:///v1",
+            "https://user:pass@gateway.example/v1",
+            "https://gateway.example/v1?key=secret",
+            "https://gateway.example/v1#fragment",
+            "https://gateway.example",
+        ] {
+            config.openrouter_inference_base = Some(invalid.into());
+            assert!(config.validate_native_mode().is_err(), "{invalid}");
+        }
     }
 
     #[test]
